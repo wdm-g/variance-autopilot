@@ -15,9 +15,10 @@ from pptx.enum.text import MSO_ANCHOR, PP_ALIGN
 from pptx.util import Inches, Pt
 
 from . import charts
-from .config import CLOSE_MONTH, DEPARTMENTS, FISCAL_YEAR, MATERIALITY_ABS, MATERIALITY_PCT
+from .config import (CLOSE_MONTH, DEPARTMENTS, FISCAL_YEAR, MATERIALITY_ABS, MATERIALITY_PCT,
+                     RD_AMORTISATION_MONTHS)
 from .engine import (Data, department_variances, favourable, kpi_summary, kpis, monthly_series, pnl_report,
-                     rd_by_project, revenue_bridge, top_transactions)
+                     rd_by_project, rd_capitalisation_summary, revenue_bridge, top_transactions)
 
 MONTH_NAME = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
 NAVY = RGBColor(0x1C, 0x3B, 0x66)
@@ -39,6 +40,7 @@ def write_excel(d: Data, out: Path, month: int = CLOSE_MONTH) -> list:
         var.to_excel(xw, sheet_name="Variances by dept", index=False)
         kpis(d).to_excel(xw, sheet_name="KPIs")
         rd_by_project(d, month).to_excel(xw, sheet_name="R&D by project")
+        rd_capitalisation_summary(d, month).to_excel(xw, sheet_name="R&D capitalisation")
     files.append(summary)
     for dept, (_, _, owner, _) in DEPARTMENTS.items():
         f = out / "owners" / f"{dept.replace(' ', '_').replace('&', 'and')}.xlsx"
@@ -134,6 +136,10 @@ def _fmt_pnl(p: pd.DataFrame, cols: list) -> str:
     return f"<table><tr>{head}</tr>{body}</table>"
 
 
+def _pct(v) -> str:
+    return "" if pd.isna(v) else f"{v:+.1%}"
+
+
 def _fmt_kpi(v: float, name: str) -> str:
     if pd.isna(v):
         return ""
@@ -144,7 +150,7 @@ def _fmt_kpi(v: float, name: str) -> str:
 
 def _kpi_table(ks: pd.DataFrame) -> str:
     rows = "".join(f"<tr><td>{n}</td>" + "".join(f"<td>{_fmt_kpi(r[c], n)}</td>" for c in ks.columns[:4]) +
-                   f"<td>{r['YTD change %']:+.1%}</td></tr>" for n, r in ks.iterrows())
+                   f"<td>{_pct(r['YTD change %'])}</td></tr>" for n, r in ks.iterrows())
     head = "".join(f"<th>{c}</th>" for c in ["KPI"] + list(ks.columns))
     return f"<table><tr>{head}</tr>{rows}</table>"
 
@@ -165,6 +171,11 @@ def write_dashboard(d: Data, out: Path, month: int = CLOSE_MONTH) -> Path:
     ks = kpi_summary(k, month)
     rd = rd_by_project(d, month)
     rd.index.name = "R&D project"
+    capsum = rd_capitalisation_summary(d, month)
+    capsum.index.name = "USD"
+    cap_note = (f"Development costs capitalised (IAS 38 / Swiss GAAP FER 10) and amortised over "
+                f"{RD_AMORTISATION_MONTHS} months." if not d.cap.empty else
+                "R&D expensed as incurred (US GAAP, ASC 730): nothing capitalised.")
     var = department_variances(d, month)
     mat = var[var["material"]].sort_values("ytd_var_budget", key=abs, ascending=False)
     last = k.xs(FISCAL_YEAR, level="year").iloc[-1]
@@ -199,7 +210,8 @@ Forecast = 8+4 (actuals to Aug, then forecast).</p>
 <th>YTD var</th><th>YTD var %</th><th>Month var</th><th>YTD var vs LY</th></tr>{mat_rows}</table>
 <h2>KPIs</h2><p class="note">Ratios per FTE are monthly amounts per FTE. YTD avg = average of the monthly values.</p>
 {_kpi_table(ks)}{kpi_imgs}
-<h2>R&amp;D by project</h2>{_df_table(rd, pct_cols=("Expense var % vs LY",))}</body></html>"""
+<h2>R&amp;D by project</h2>{_df_table(rd, pct_cols=("Spend var % vs LY",))}
+<h2>R&amp;D: from spend to P&amp;L</h2><p class="note">{cap_note}</p>{_df_table(capsum)}</body></html>"""
     f = out / f"dashboard_{FISCAL_YEAR}_{month:02d}.html"
     f.write_text(page, encoding="utf-8")
     return f
@@ -299,7 +311,7 @@ def write_deck(d: Data, out: Path, month: int = CLOSE_MONTH, max_variance_slides
     rows = [["KPI"] + list(ks.columns)]
     colors = {}
     for i, (n, r) in enumerate(ks.iterrows(), start=1):
-        rows.append([n] + [_fmt_kpi(r[c], n) for c in ks.columns[:4]] + [f"{r['YTD change %']:+.1%}"])
+        rows.append([n] + [_fmt_kpi(r[c], n) for c in ks.columns[:4]] + [_pct(r['YTD change %'])])
     _table(s, rows, Inches(0.4), Inches(1.2), Inches(12.5), font=11)
     s = prs.slides.add_slide(prs.slide_layouts[5])
     _title(s, "KPI trends, this year vs last year")
@@ -310,11 +322,14 @@ def write_deck(d: Data, out: Path, month: int = CLOSE_MONTH, max_variance_slides
 
     rd = rd_by_project(d, month)
     s = prs.slides.add_slide(prs.slide_layouts[5])
-    _title(s, "R&D expenses by project, YTD")
+    _title(s, "R&D by project and capitalisation, YTD")
     rows = [["Project"] + list(rd.columns)] + [
-        [i] + [f"{v:,.0f}" for v in r.iloc[:4]] + [f"{r.iloc[4]:+.1%}"] for i, r in rd.iterrows()]
-    _table(s, rows, Inches(0.4), Inches(1.3), Inches(12.5), font=12)
-    _comment_box(s, Inches(0.4), Inches(4.6), Inches(12.5), Inches(2.2), "Comment:")
+        [i] + [_pct(v) if "%" in c else f"{v:,.0f}" for c, v in r.items()] for i, r in rd.iterrows()]
+    _table(s, rows, Inches(0.4), Inches(1.2), Inches(12.5), font=11)
+    capsum = rd_capitalisation_summary(d, month)
+    rows = [["USD"] + list(capsum.columns)] + [[i] + [f"{v:,.0f}" for v in r] for i, r in capsum.iterrows()]
+    _table(s, rows, Inches(0.4), Inches(3.4), Inches(7.5), font=11, bold_rows=[4])
+    _comment_box(s, Inches(8.2), Inches(3.4), Inches(4.7), Inches(3.4), "Comment:")
 
     var = department_variances(d, month)
     key = var[var["material"]].sort_values("ytd_var_budget", key=abs, ascending=False).head(max_variance_slides)

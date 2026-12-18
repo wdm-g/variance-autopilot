@@ -22,6 +22,7 @@ pip install -r requirements.txt
 python -m varpilot.generate          # writes ~130k lines to data/
 python -m varpilot.run               # writes the review for the last closed month to output/
 python -m varpilot.run --month 9     # or any other month
+python -m varpilot.run --no-rd-capitalisation   # US GAAP: expense all R&D
 python -m pytest -q
 ```
 
@@ -37,6 +38,8 @@ python -m pytest -q
 
 **Material variances** by department and account. A variance is material when it passes both thresholds, USD 25,000 **and** 10% (set in `config.py`). For each one, the review shows the monthly trend against budget and last year, the vendors that moved most against last year (with vendors new this year flagged), and the largest lines.
 
+**R&D capitalisation.** Development costs that meet the criteria (IFRS IAS 38, Swiss GAAP FER 10) are capitalised from project staff costs and amortised straight-line over 36 months; the P&L shows R&D net of both, and the review shows the bridge from gross spend to the P&L line. Under US GAAP (ASC 730), R&D is expensed as incurred: run with `--no-rd-capitalisation`. Rates per project and the amortisation period are in `config.py`.
+
 **KPIs**, month and YTD average, this year vs last year:
 
 - FTE total and by function
@@ -51,6 +54,8 @@ python -m pytest -q
 - Variance = actual minus comparator. Green is favourable: higher revenue, lower cost.
 - FX: actuals at the actual monthly rate, budget at the budget rate. The forecast is an 8+4: actuals to August at actual rates, then forecast at budget rates.
 - Costs are positive numbers; the operating result is revenue minus costs.
+- Data quality: if a line has no FX rate, the run stops and lists the missing currency and months, instead of silently dropping lines from the totals.
+- Simplification: only capitalisations inside the data window (from January last year) are amortised, so last year's amortisation is understated.
 
 ## What the planted data contains
 
@@ -72,12 +77,13 @@ On revenue: licenses sell more than budget, service projects fewer, and kits car
 ```
 varpilot/
   config.py     entities, departments, owners, accounts, products, thresholds
-  generate.py   synthetic ledger, budget, forecast, FX, FTE, bookings, R&D capitalisation
-  engine.py     P&L, comparisons, bridge, materiality, transaction drill-down, KPIs
+  generate.py   synthetic ledger, budget, forecast, FX, FTE, bookings
+  engine.py     FX conversion and checks, R&D capitalisation, P&L, comparisons, bridge, materiality, drill-down, KPIs
   charts.py     waterfall, KPI trends, monthly trends (matplotlib)
   outputs.py    Excel, email drafts, HTML dashboard, PowerPoint deck
   run.py        command line entry point
-tests/          13 checks: subtotals, YTD = sum of months, bridge adds up, ties to the P&L, materiality rules, outputs
+tests/          18 checks: subtotals, YTD = sum of months, bridge adds up, ties to the P&L, materiality rules,
+                R&D net of capitalisation, straight-line amortisation, US GAAP mode, missing FX stops the run, outputs
 ```
 
 ## Using it on real data

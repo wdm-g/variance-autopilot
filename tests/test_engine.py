@@ -7,7 +7,9 @@ import pandas as pd
 import pytest
 
 from varpilot import engine, generate, outputs
-from varpilot.config import CLOSE_MONTH, FISCAL_YEAR, MATERIALITY_ABS, MATERIALITY_PCT
+from varpilot.config import (CLOSE_MONTH, FISCAL_YEAR, MATERIALITY_ABS, MATERIALITY_PCT,
+                             RD_AMORTISATION_MONTHS)
+from varpilot.engine import AMORTISATION, CAPITALISED
 
 
 @pytest.fixture(scope="session")
@@ -71,12 +73,9 @@ def test_materiality_needs_both_thresholds(abs_, pct, expected):
     assert bool(engine.is_material(pd.Series([abs_]), pd.Series([pct])).iloc[0]) is expected
 
 
-def test_planted_stories_are_found():
-    """The full-size dataset hides four overspends; the review must surface all of them."""
-    d = engine.load("data") if Path("data/expense_transactions.csv").exists() else None
-    if d is None:
-        pytest.skip("run `python -m varpilot.generate` first")
-    v = engine.department_variances(d)
+def test_planted_stories_are_found(data):
+    """The generated data hides four overspends; the review must surface all of them."""
+    v = engine.department_variances(data)
     found = set(map(tuple, v[v["material"]][["department", "account"]].values))
     assert {("Platform R&D", "Consultants"), ("Sales US", "Travel & Entertainment"),
             ("IT", "Software licenses"), ("Lab Operations", "Lab materials")} <= found
@@ -97,3 +96,59 @@ def test_outputs_are_written(data, tmp_path):
         msg = email.message_from_bytes(f.read_bytes())
         assert msg["X-Unsent"] == "1"
         assert any(p.get_filename() for p in msg.walk()), "owner workbook should be attached"
+
+
+# ---------------------------------------------------------------- R&D capitalisation (IAS 38 / Swiss GAAP FER 10)
+@pytest.fixture(scope="session")
+def data_expensed(tmp_path_factory):
+    folder = tmp_path_factory.mktemp("data_off")
+    generate.main(rows=20_000, out=str(folder))
+    return engine.load(str(folder), rd_capitalisation=False)
+
+
+def _rd_gross(d, year, months):
+    tx = d.tx
+    sel = (tx["year"] == year) & tx["month"].isin(months) & (tx["function"] == "R&D") & \
+          ~tx["account"].isin([CAPITALISED, AMORTISATION])
+    return tx.loc[sel, "amount_usd"].sum()
+
+
+def test_rd_in_pnl_is_net_of_capitalisation(data):
+    p = engine.pnl_report(data)
+    ytd = range(1, CLOSE_MONTH + 1)
+    cap = data.cap[(data.cap["year"] == FISCAL_YEAR) & data.cap["month"].isin(ytd)]
+    expected = _rd_gross(data, FISCAL_YEAR, ytd) - cap["capitalised_usd"].sum() + cap["amortisation_usd"].sum()
+    assert p.loc["R&D", "YTD"] == pytest.approx(expected, rel=1e-9)
+    assert cap["capitalised_usd"].sum() > 0
+
+
+def test_amortisation_is_straight_line_from_next_month(data):
+    c = data.cap.groupby(["year", "month"])[["capitalised_usd", "amortisation_usd"]].sum().reset_index()
+    c["t"] = (c["year"] - c["year"].min()) * 12 + c["month"]
+    for _, r in c.iterrows():
+        prior = c[(c["t"] < r["t"]) & (c["t"] >= r["t"] - RD_AMORTISATION_MONTHS)]["capitalised_usd"].sum()
+        assert r["amortisation_usd"] == pytest.approx(prior / RD_AMORTISATION_MONTHS, abs=0.01)
+
+
+def test_full_run_works_with_capitalisation_off(data_expensed, tmp_path):
+    assert outputs.write_dashboard(data_expensed, tmp_path).exists()
+    assert outputs.write_deck(data_expensed, tmp_path).exists()
+    assert outputs.write_excel(data_expensed, tmp_path / "excel")
+
+
+def test_capitalisation_off_expenses_all_rd(data_expensed):
+    """US GAAP (ASC 730): R&D expensed as incurred, nothing capitalised."""
+    p = engine.pnl_report(data_expensed)
+    ytd = range(1, CLOSE_MONTH + 1)
+    assert data_expensed.cap.empty
+    assert p.loc["R&D", "YTD"] == pytest.approx(_rd_gross(data_expensed, FISCAL_YEAR, ytd), rel=1e-9)
+
+
+# ---------------------------------------------------------------- data quality
+def test_missing_fx_rate_stops_the_run(tmp_path):
+    generate.main(rows=5_000, out=str(tmp_path))
+    fx = pd.read_csv(tmp_path / "fx_rates.csv")
+    fx = fx[~((fx["currency"] == "EUR") & (fx["year"] == FISCAL_YEAR) & (fx["month"] == 3))]
+    fx.to_csv(tmp_path / "fx_rates.csv", index=False)
+    with pytest.raises(ValueError, match="EUR"):
+        engine.load(str(tmp_path))

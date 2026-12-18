@@ -14,11 +14,13 @@ import numpy as np
 import pandas as pd
 
 from .config import (CLOSE_MONTH, DEPARTMENTS, FISCAL_YEAR, FORECAST_MONTH, MATERIALITY_ABS,
-                     MATERIALITY_PCT, RD_DEPARTMENTS, SALES_DEPARTMENTS)
+                     MATERIALITY_PCT, RD_AMORTISATION_MONTHS, RD_CAP_ACCOUNTS, RD_CAP_RATE,
+                     RD_CAP_RATE_BUDGET, RD_CAPITALISATION, RD_DEPARTMENTS, SALES_DEPARTMENTS)
 
 LY = FISCAL_YEAR - 1
 PNL_LINES = ["Revenue", "COGS", "Gross margin", "R&D", "S&M", "G&A", "Total OPEX", "Operating result"]
 COST_LINES = {"COGS", "R&D", "S&M", "G&A", "Total OPEX"}
+CAPITALISED, AMORTISATION = "R&D capitalised", "R&D amortisation"
 
 
 @dataclass
@@ -30,30 +32,100 @@ class Data:
     rev_budget: pd.DataFrame  # revenue budget, with amount_usd
     fte: pd.DataFrame
     bookings: pd.DataFrame
-    rd_cap: pd.DataFrame
+    cap: pd.DataFrame         # actual R&D capitalisation and amortisation by month, department, project
     fx: pd.DataFrame
 
 
 def _to_usd(df: pd.DataFrame, fx: pd.DataFrame, rate: str) -> pd.DataFrame:
+    """Convert amount_lc to USD. Stops if any line has no rate, instead of dropping it silently."""
     df = df.merge(fx[["year", "month", "currency", rate]], on=["year", "month", "currency"], how="left")
+    missing = df[df[rate].isna()]
+    if not missing.empty:
+        keys = missing[["year", "month", "currency"]].drop_duplicates().sort_values(["year", "month", "currency"])
+        listed = ", ".join(f"{r.currency} {r.year}-{r.month:02d}" for r in keys.itertuples())
+        raise ValueError(f"No {rate} for {len(missing):,} lines ({missing['amount_lc'].sum():,.0f} in local "
+                         f"currency): {listed}. Add the rates to fx_rates.csv.")
     df["amount_usd"] = df["amount_lc"] * df[rate]
     return df.drop(columns=rate)
 
 
-def load(folder: str = "data") -> Data:
+def _capitalised(exp: pd.DataFrame, by_project: bool) -> pd.DataFrame:
+    """Staff cost booked to development projects x capitalisation rate, by month and department
+    (and project for actuals, which carry timesheet detail)."""
+    keys = ["department", "project"] if by_project else ["department"]
+    staff = exp[exp["department"].isin(RD_DEPARTMENTS) & exp["account"].isin(RD_CAP_ACCOUNTS)].copy()
+    staff["rate"] = staff["project"].map(RD_CAP_RATE).fillna(0.0) if by_project else RD_CAP_RATE_BUDGET
+    staff["capitalised_usd"] = staff["amount_usd"] * staff["rate"]
+    return staff.groupby(["year", "month"] + keys)["capitalised_usd"].sum().reset_index()
+
+
+def _amortise(c: pd.DataFrame, keys: list) -> pd.DataFrame:
+    """Straight-line amortisation over RD_AMORTISATION_MONTHS, from the month after capitalisation.
+    Simplification: only capitalisations inside the data window are amortised."""
+    c = c.assign(t=c["year"] * 12 + c["month"] - 1)
+    months = range(c["t"].min(), c["t"].max() + 1)
+    out = []
+    for key, g in c.groupby(keys):
+        series = g.groupby("t")["capitalised_usd"].sum()
+        for t in months:
+            prior = series[(series.index < t) & (series.index >= t - RD_AMORTISATION_MONTHS)].sum()
+            row = dict(zip(keys, key if isinstance(key, tuple) else (key,)))
+            row.update(year=t // 12, month=t % 12 + 1, capitalised_usd=series.get(t, 0.0),
+                       amortisation_usd=prior / RD_AMORTISATION_MONTHS)
+            out.append(row)
+    return pd.DataFrame(out)
+
+
+def _with_capitalisation(exp: pd.DataFrame, cap: pd.DataFrame) -> pd.DataFrame:
+    """Add capitalisation (negative) and amortisation (positive) as R&D lines, so every
+    report (P&L, department variances, owner workbooks) is net of capitalisation."""
+    if cap.empty:
+        return exp
+    rows = []
+    for account, col, sign in ((CAPITALISED, "capitalised_usd", -1), (AMORTISATION, "amortisation_usd", 1)):
+        r = cap.copy()
+        r["account"], r["amount_usd"] = account, sign * r[col]
+        rows.append(r.drop(columns=["capitalised_usd", "amortisation_usd"]))
+    add = pd.concat(rows, ignore_index=True)
+    add = add[add["amount_usd"] != 0]
+    add["entity"] = add["department"].map(lambda x: DEPARTMENTS[x][0])
+    add["function"] = "R&D"
+    add["vendor"] = "Capitalisation (IAS 38)"
+    if "date" in exp:
+        add["date"] = add["year"].astype(str) + "-" + add["month"].map("{:02d}".format) + "-28"
+    return pd.concat([exp, add], ignore_index=True)
+
+
+def load(folder: str = "data", rd_capitalisation: bool = RD_CAPITALISATION) -> Data:
     p = Path(folder)
     r = lambda n: pd.read_csv(p / f"{n}.csv", low_memory=False)
     fx = r("fx_rates")
+    tx = _to_usd(r("expense_transactions"), fx, "actual_rate")
+    budget = _to_usd(r("expense_budget"), fx, "budget_rate")
     fc = r("expense_forecast")
-    fc_closed = _to_usd(fc[fc["month"] <= FORECAST_MONTH], fx, "actual_rate")
-    fc_open = _to_usd(fc[fc["month"] > FORECAST_MONTH], fx, "budget_rate")
-    rev_bud = r("revenue_budget")
-    return Data(tx=_to_usd(r("expense_transactions"), fx, "actual_rate"),
-                budget=_to_usd(r("expense_budget"), fx, "budget_rate"),
-                forecast=pd.concat([fc_closed, fc_open], ignore_index=True),
+    forecast = pd.concat([_to_usd(fc[fc["month"] <= FORECAST_MONTH], fx, "actual_rate"),
+                          _to_usd(fc[fc["month"] > FORECAST_MONTH], fx, "budget_rate")], ignore_index=True)
+    cap = pd.DataFrame(columns=["year", "month", "department", "project", "capitalised_usd", "amortisation_usd"])
+    if rd_capitalisation:
+        actual_cap = _capitalised(tx, by_project=True)
+        cap = _amortise(actual_cap, ["department", "project"])
+        # Budget and forecast: planned rate this year, plus amortisation of last year's actual asset.
+        # Budget: planned rate this year, plus amortisation of last year's actual asset.
+        # Forecast (8+4): actual capitalisation for closed months, planned rate after.
+        by_dept = actual_cap.groupby(["year", "month", "department"])["capitalised_usd"].sum().reset_index()
+        def planned(df, actual_until=0):
+            known = by_dept[(by_dept["year"] == LY) |
+                            ((by_dept["year"] == FISCAL_YEAR) & (by_dept["month"] <= actual_until))]
+            plan = _capitalised(df[(df["year"] == FISCAL_YEAR) & (df["month"] > actual_until)], by_project=False)
+            c = _amortise(pd.concat([known, plan], ignore_index=True), ["department"])
+            return c[c["year"] == FISCAL_YEAR]
+        tx = _with_capitalisation(tx, cap)
+        budget = _with_capitalisation(budget, planned(budget))
+        forecast = _with_capitalisation(forecast, planned(forecast, actual_until=FORECAST_MONTH))
+    return Data(tx=tx, budget=budget, forecast=forecast,
                 inv=_to_usd(r("revenue_transactions"), fx, "actual_rate"),
-                rev_budget=_to_usd(rev_bud, fx, "budget_rate"),
-                fte=r("fte"), bookings=r("bookings"), rd_cap=r("rd_capitalisation"), fx=fx)
+                rev_budget=_to_usd(r("revenue_budget"), fx, "budget_rate"),
+                fte=r("fte"), bookings=r("bookings"), cap=cap, fx=fx)
 
 
 # ---------------------------------------------------------------- P&L
@@ -224,7 +296,7 @@ def kpis(d: Data) -> pd.DataFrame:
     sales_te = by_acc("Travel & Entertainment", SALES_DEPARTMENTS)
     lic = by_acc("Software licenses")
     fac = by_acc("Facilities & Rent")
-    cap = d.rd_cap.groupby(["year", "month"])["capitalised_usd"].sum()
+    cap = d.cap.groupby(["year", "month"])["capitalised_usd"].sum() if not d.cap.empty else None
     k = pd.DataFrame(index=p.index)
     k["Revenue"] = p["Revenue"]
     k["FTE total"] = fte_tot
@@ -236,22 +308,38 @@ def kpis(d: Data) -> pd.DataFrame:
     k["Revenue per sales FTE"] = p["Revenue"] / sales_fte
     k["Bookings per sales FTE"] = book / sales_fte
     k["Bookings per USD of sales T&E"] = book / sales_te
-    k["R&D capitalised per R&D FTE"] = cap / rd_fte
+    k["R&D capitalised per R&D FTE"] = cap / rd_fte if cap is not None else np.nan
     k["Licenses per FTE"] = lic / fte_tot
     k["Facilities per FTE"] = fac / fte_tot
     return k.loc[[i for i in k.index if i[0] == LY or i[1] <= CLOSE_MONTH]]
 
 
 def rd_by_project(d: Data, month: int = CLOSE_MONTH) -> pd.DataFrame:
-    """R&D expense and capitalised amount by project, YTD this year vs last year."""
-    tx = d.tx[(d.tx["department"].isin(RD_DEPARTMENTS)) & (d.tx["project"].notna()) & (d.tx["month"] <= month)]
+    """R&D spend (before capitalisation) and capitalised amount by project, YTD this year vs last year."""
+    tx = d.tx[(d.tx["department"].isin(RD_DEPARTMENTS)) & (d.tx["project"].notna()) & (d.tx["month"] <= month)
+              & ~d.tx["account"].isin([CAPITALISED, AMORTISATION])]
     exp = tx.pivot_table(index="project", columns="year", values="amount_usd", aggfunc="sum")
-    cap = d.rd_cap[d.rd_cap["month"] <= month].pivot_table(index="project", columns="year",
-                                                            values="capitalised_usd", aggfunc="sum")
-    out = pd.DataFrame({"Expense YTD": exp[FISCAL_YEAR], "Expense YTD LY": exp[LY],
-                        "Capitalised YTD": cap[FISCAL_YEAR], "Capitalised YTD LY": cap[LY]})
-    out["Expense var % vs LY"] = out["Expense YTD"] / out["Expense YTD LY"] - 1
+    out = pd.DataFrame({"Spend YTD": exp[FISCAL_YEAR], "Spend YTD LY": exp[LY]})
+    if not d.cap.empty:
+        cap = d.cap[d.cap["month"] <= month].pivot_table(index="project", columns="year",
+                                                         values="capitalised_usd", aggfunc="sum")
+        out["Capitalised YTD"], out["Capitalised YTD LY"] = cap[FISCAL_YEAR], cap[LY]
+    out["Spend var % vs LY"] = out["Spend YTD"] / out["Spend YTD LY"] - 1
     return out
+
+
+def rd_capitalisation_summary(d: Data, month: int = CLOSE_MONTH) -> pd.DataFrame:
+    """R&D bridge from gross spend to the P&L line, YTD: actual, budget and last year."""
+    ytd = range(1, month + 1)
+    def col(df, year):
+        f = df[(df["year"] == year) & df["month"].isin(ytd) & (df["function"] == "R&D")]
+        gross = f.loc[~f["account"].isin([CAPITALISED, AMORTISATION]), "amount_usd"].sum()
+        capd = f.loc[f["account"] == CAPITALISED, "amount_usd"].sum()
+        amort = f.loc[f["account"] == AMORTISATION, "amount_usd"].sum()
+        return pd.Series({"R&D spend (gross)": gross, "Capitalised": capd, "Amortisation": amort,
+                          "R&D in P&L (net)": gross + capd + amort})
+    return pd.DataFrame({"YTD actual": col(d.tx, FISCAL_YEAR), "YTD budget": col(d.budget, FISCAL_YEAR),
+                         "YTD last year": col(d.tx, LY)})
 
 
 def monthly_series(d: Data, department: str, account: str) -> dict:
