@@ -46,3 +46,15 @@ PRODUCTS = {               # product: budget price per unit in USD
 # A variance is "material" if both thresholds are passed.
 MATERIALITY_ABS = 25_000.0   # USD
 MATERIALITY_PCT = 0.10       # 10%
+
+# R&D capitalisation (IFRS IAS 38 / Swiss GAAP FER 10). Development costs that meet the
+# criteria are capitalised and amortised; under US GAAP (ASC 730) R&D is expensed as
+# incurred, so set RD_CAPITALISATION = False (or run with --no-rd-capitalisation).
+RD_CAPITALISATION = True
+RD_CAP_ACCOUNTS = ["Salaries", "Social charges"]   # staff cost booked to development projects
+RD_CAP_RATE = {                  # share of project staff cost that meets the criteria (from timesheets)
+    "P-101 Assay automation": 0.40, "P-102 Data pipeline": 0.40, "P-103 New panel": 0.0,  # research phase
+    "P-104 Cloud platform": 0.50, "P-105 QC analytics": 0.30,
+}
+RD_CAP_RATE_BUDGET = 0.30        # budget and forecast carry no project detail: one planned rate
+RD_AMORTISATION_MONTHS = 36      # straight line, from the month after capitalisation

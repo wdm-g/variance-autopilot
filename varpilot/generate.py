@@ -177,17 +177,6 @@ def bookings(rng):
     return pd.DataFrame(rows)
 
 
-def rd_capitalisation(rng):
-    """Share of R&D salaries capitalised, by project and month (USD)."""
-    rows = []
-    for year in (LY, FISCAL_YEAR):
-        for m in range(1, 13 if year == LY else CLOSE_MONTH + 1):
-            for p in RD_PROJECTS:
-                rows.append({"year": year, "month": m, "project": p,
-                             "capitalised_usd": round(max(0, rng.normal(38_000, 9_000)) * (0.8 if year == LY else 1), 2)})
-    return pd.DataFrame(rows)
-
-
 def main(rows: int = 200_000, out: str = "data"):
     rng = np.random.default_rng(7)
     path = Path(out)
@@ -196,7 +185,7 @@ def main(rows: int = 200_000, out: str = "data"):
     inv, rev_bud = revenue(rng)
     tables = {"expense_transactions": tx, "expense_budget": bud, "expense_forecast": fc,
               "revenue_transactions": inv, "revenue_budget": rev_bud, "fx_rates": fx_rates(rng),
-              "fte": fte_plan(rng), "bookings": bookings(rng), "rd_capitalisation": rd_capitalisation(rng)}
+              "fte": fte_plan(rng), "bookings": bookings(rng)}
     for name, df in tables.items():
         df.to_csv(path / f"{name}.csv", index=False)
     print(f"{len(tx) + len(inv):,} transaction lines written to {path}/")
